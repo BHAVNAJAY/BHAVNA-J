@@ -3,15 +3,16 @@ import { withBase } from "./base";
 
 /**
  * Where the chat widget sends questions.
- * - NEXT_PUBLIC_CHAT_API_URL or chat.apiUrl (src/data/portfolio.ts) set → that server (needed when the site
- *   is a static export, e.g. GitHub Pages).
- * - static export without it      → null: the widget still shows, but replies that no server is connected yet.
- * - normal Next server (dev/Vercel) → this site's own /api/chat.
+ * - NEXT_PUBLIC_CHAT_API_URL set → that server, always.
+ * - static export (GitHub Pages) → chat.apiUrl (src/data/portfolio.ts), since it has no server of its own;
+ *   null if that is empty: the widget still shows, but replies that no server is connected yet.
+ * - normal Next server (dev/Vercel) → this site's own /api/chat. Never chat.apiUrl: the live server refuses
+ *   other origins such as localhost.
  * Only the URL is public; the Gemini key stays on the server.
  */
 export function chatEndpoint(): string | null {
-  const external = process.env.NEXT_PUBLIC_CHAT_API_URL || chat.apiUrl;
+  const isStatic = process.env.NEXT_PUBLIC_STATIC_EXPORT === "1";
+  const external = process.env.NEXT_PUBLIC_CHAT_API_URL || (isStatic ? chat.apiUrl : "");
   if (external) return `${external.replace(/\/$/, "")}/api/chat`;
-  if (process.env.NEXT_PUBLIC_STATIC_EXPORT === "1") return null;
-  return withBase("/api/chat");
+  return isStatic ? null : withBase("/api/chat");
 }

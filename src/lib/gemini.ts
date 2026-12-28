@@ -12,7 +12,11 @@ import type { ChatTurn } from "./chatValidation";
  */
 export const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const MAX_OUTPUT_TOKENS = 2048; // headroom: thinking models count reasoning tokens against this
-const TIMEOUT_MS = 40_000;
+/** Used when the main model is overloaded, out of quota or not answering. */
+const FALLBACK_MODEL = "gemini-3.1-flash-lite";
+/** Per attempt. Three attempts plus the question embedding must fit in the route's 60 s maxDuration. */
+const ATTEMPT_TIMEOUT_MS = 15_000;
+const RETRY_DELAY_MS = 500;
 
 export class ChatError extends Error {
   constructor(
@@ -37,34 +41,47 @@ export async function generateAnswer(opts: { system: string; history: ChatTurn[]
     { role: "user", parts: [{ text: opts.message }] },
   ];
 
-  try {
-    const response = await ai.models.generateContent({
-      model: process.env.GEMINI_MODEL || DEFAULT_MODEL,
-      contents,
-      config: {
-        systemInstruction: opts.system,
-        maxOutputTokens: MAX_OUTPUT_TOKENS,
-        // Short factual Q&A over a small knowledge base does not need long reasoning; LOW keeps replies fast.
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        abortSignal: AbortSignal.timeout(TIMEOUT_MS),
-      },
-    });
-    const text = response.text?.trim();
-    if (!text) throw new ChatError(502, "I couldn't put an answer together for that. Could you rephrase the question?");
-    return text;
-  } catch (err) {
-    if (err instanceof ChatError) throw err;
-    if (err instanceof ApiError) {
-      if (err.status === 429) throw new ChatError(429, "The assistant is busy right now. Please try again in a minute.");
-      if (err.status === 400 || err.status === 401 || err.status === 403 || err.status === 404) {
-        // bad key, wrong model id, blocked key… a configuration problem, not the visitor's fault
-        throw new ChatError(503, "The assistant is temporarily unavailable.");
-      }
-      throw new ChatError(502, "The assistant ran into a problem. Please try again.");
+  // Gemini regularly has short "high demand" (503) spikes and stalled requests, so one failure is not final.
+  const model = process.env.GEMINI_MODEL || DEFAULT_MODEL;
+  const attempts = [model, FALLBACK_MODEL, model];
+  let failure = new ChatError(502, "The assistant ran into a problem. Please try again.");
+
+  for (const [i, attemptModel] of attempts.entries()) {
+    if (i > 0) await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
+    const signal = AbortSignal.timeout(ATTEMPT_TIMEOUT_MS);
+    try {
+      const response = await ai.models.generateContent({
+        model: attemptModel,
+        contents,
+        config: {
+          systemInstruction: opts.system,
+          maxOutputTokens: MAX_OUTPUT_TOKENS,
+          // Short factual Q&A over a small knowledge base does not need long reasoning; LOW keeps replies fast.
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          abortSignal: signal,
+        },
+      });
+      const text = response.text?.trim();
+      if (text) return text;
+      failure = new ChatError(502, "I couldn't put an answer together for that. Could you rephrase the question?");
+    } catch (err) {
+      failure = toChatError(err, signal.aborted);
+      console.warn(`[chat] attempt ${i + 1} (${attemptModel}) failed: ${err instanceof ApiError ? err.status : signal.aborted ? "timeout" : "network"}`);
+      if (failure.status === 503) break; // configuration problem: retrying cannot help
     }
-    if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
-      throw new ChatError(504, "That took too long. Please try again.");
-    }
-    throw new ChatError(502, "The assistant ran into a problem. Please try again.");
   }
+  throw failure;
+}
+
+function toChatError(err: unknown, timedOut: boolean): ChatError {
+  if (err instanceof ApiError) {
+    if (err.status === 429) return new ChatError(429, "The assistant is busy right now. Please try again in a minute.");
+    if (err.status === 400 || err.status === 401 || err.status === 403 || err.status === 404) {
+      // bad key, wrong model id, blocked key… a configuration problem, not the visitor's fault
+      return new ChatError(503, "The assistant is temporarily unavailable.");
+    }
+  } else if (timedOut) {
+    return new ChatError(504, "That took too long. Please try again.");
+  }
+  return new ChatError(502, "The assistant ran into a problem. Please try again.");
 }
